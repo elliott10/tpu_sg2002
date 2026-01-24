@@ -1,6 +1,7 @@
 # SG2002 TPU Device Driver
 
 SG2002 TPU 设备的Rust驱动。
+
 使用 Rust 最小化设备层实现，去除操作系统内核依赖，保留硬件操作逻辑，便于在裸机或自研RustOS上集成运行。
 
 ## 特性
@@ -8,7 +9,6 @@ SG2002 TPU 设备的Rust驱动。
 - **KernelFns 抽象层**：隔离系统相关能力（日志、时间、时钟控制、缓存同步）
 - **硬件操作**：TDMA/TIU 寄存器访问与控制流程
 - **DMA 缓冲区执行**：支持描述符模式和 PIO 模式
-- **PMU 性能监控**：支持 TPU 性能数据采集
 - **挂起/恢复**：支持电源管理
 - **结构对齐**：IOCTL 结构体使用 `#[repr(C)]` 保证 ABI 兼容
 
@@ -265,7 +265,9 @@ pub trait KernelFns {
     
     /// 复位 TPU 硬件（可选）
     fn reset(&self) {}
-    
+
+    // DMA 内存申请相关的函数
+
     /// DMA 缓存同步（可选）
     fn dma_sync_for_device(&self, _paddr: PhysAddr, _size: usize) {}
     fn dma_sync_for_cpu(&self, _paddr: PhysAddr, _size: usize) {}
