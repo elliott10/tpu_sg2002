@@ -18,7 +18,10 @@ pub enum LogLevel {
 /// Kernel functions required by the TPU device layer.
 pub trait KernelFns {
     /// Sleep for the given number of milliseconds.
-    fn sleep_ms(&self, ms: u32);
+    ///
+    /// Optional hook. The current SG2002 fast path no longer relies on this,
+    /// but it is retained for portability and future backoff strategies.
+    fn sleep_ms(&self, _ms: u32) {}
 
     /// Return a monotonic timestamp in microseconds.
     fn now_us(&self) -> TimeStamp;

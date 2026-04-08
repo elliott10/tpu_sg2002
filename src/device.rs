@@ -388,7 +388,7 @@ impl<K: KernelFns> TpuDevice<K> {
                 debug!("wait_tdma_done: timeout");
                 return Err(TpuError::Timeout);
             }
-            self.kfns.sleep_ms(1);
+            spin_loop();
         }
     }
 

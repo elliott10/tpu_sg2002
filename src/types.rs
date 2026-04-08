@@ -1,6 +1,6 @@
 //! TPU data types and structures.
 
-use crate::{PhysAddr, registers::CPU_ENGINE_DESCRIPTOR_NUM};
+use crate::{PhysAddr, TpuError, registers::CPU_ENGINE_DESCRIPTOR_NUM};
 use crate::platform::TPU_DMABUF_HEADER_M;
 
 /// DMA buffer header used by the TPU firmware.
@@ -39,7 +39,8 @@ impl DmaHeader {
     pub const MAGIC: u16 = TPU_DMABUF_HEADER_M;
 
     pub fn is_valid(&self) -> bool {
-        self.dmabuf_magic_m == Self::MAGIC && self.dmabuf_magic_s == Self::MAGIC
+        // Keep compatibility with the original C driver, which validates only magic_m.
+        self.dmabuf_magic_m == Self::MAGIC
     }
 
     pub fn arraybase(&self, idx: usize) -> u64 {
@@ -65,6 +66,47 @@ impl DmaHeader {
     }
 }
 
+/// Borrowed view of a TPU command DMA buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct DmabufView<'a> {
+    pub header: &'a DmaHeader,
+    pub descs: &'a [CpuSyncDesc],
+}
+
+/// Parse a TPU command DMA buffer from a raw CPU-accessible pointer.
+///
+/// # Safety
+///
+/// Caller must ensure `dmabuf_vaddr` points to readable memory of length
+/// `dmabuf_len` for the entire returned lifetime.
+pub unsafe fn parse_dmabuf_view<'a>(dmabuf_vaddr: *const u8, dmabuf_len: usize) -> Result<DmabufView<'a>, TpuError> {
+    if dmabuf_vaddr.is_null() {
+        return Err(TpuError::InvalidParameter);
+    }
+
+    let header_size = core::mem::size_of::<DmaHeader>();
+    if dmabuf_len < header_size {
+        return Err(TpuError::InvalidParameter);
+    }
+
+    let header = unsafe { &*(dmabuf_vaddr as *const DmaHeader) };
+    let desc_count = header.cpu_desc_count as usize;
+    let desc_bytes = desc_count
+        .checked_mul(core::mem::size_of::<CpuSyncDesc>())
+        .ok_or(TpuError::InvalidParameter)?;
+    let required = header_size
+        .checked_add(desc_bytes)
+        .ok_or(TpuError::InvalidParameter)?;
+    if required > dmabuf_len {
+        return Err(TpuError::InvalidParameter);
+    }
+
+    let desc_ptr = unsafe { dmabuf_vaddr.add(header_size) as *const CpuSyncDesc };
+    let descs = unsafe { core::slice::from_raw_parts(desc_ptr, desc_count) };
+
+    Ok(DmabufView { header, descs })
+}
+
 /// CPU sync descriptor embedded in command buffers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -74,7 +116,8 @@ pub struct CpuSyncDesc {
     pub num_gdma: u32,
     pub offset_bd: u32,
     pub offset_gdma: u32,
-    pub reserved: [u32; CPU_ENGINE_DESCRIPTOR_NUM - 7],
+    pub reserved: [u32; 2],
+    pub str_data: [u8; (CPU_ENGINE_DESCRIPTOR_NUM - 7) * core::mem::size_of::<u32>()],
 }
 
 impl Default for CpuSyncDesc {
@@ -85,7 +128,8 @@ impl Default for CpuSyncDesc {
             num_gdma: 0,
             offset_bd: 0,
             offset_gdma: 0,
-            reserved: [0; CPU_ENGINE_DESCRIPTOR_NUM - 7],
+            reserved: [0; 2],
+            str_data: [0; (CPU_ENGINE_DESCRIPTOR_NUM - 7) * core::mem::size_of::<u32>()],
         }
     }
 }

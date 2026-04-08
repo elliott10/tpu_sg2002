@@ -40,7 +40,7 @@ pub enum TpuError {
 }
 
 // Core types
-pub use types::{DmaHeader, CpuSyncDesc, TpuConfig, TpuTdmaPioInfo};
+pub use types::{CpuSyncDesc, DmabufView, DmaHeader, TpuConfig, TpuTdmaPioInfo, parse_dmabuf_view};
 pub use device::TpuDevice;
 pub use kernel_fns::{PhysAddr, TimeStamp, LogLevel, KernelFns};
 

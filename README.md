@@ -32,110 +32,56 @@ src/
 
 ### Linux 驱动 vs Rust 库对照
 
-| Linux 驱动阶段 | Linux 函数 | Rust 库对应方法 |
-|---------------|-----------|----------------|
-| 模块探测 | `cvi_tpu_probe()` | `TpuDevice::new()` + `probe_setting()` |
-| 设备打开 | `cvi_tpu_open()` → `platform_tpu_open()` | `open()` |
-| 推理前初始化 | `platform_tpu_init()` | `platform_init()` |
-| 执行 DMA 缓冲区 | `platform_run_dmabuf()` | `run_dmabuf()` |
-| 执行 PIO 传输 | `platform_run_pio()` | `run_pio()` |
-| 推理后清理 | `platform_tpu_deinit()` | `platform_deinit()` |
-| 超时复位 | `platform_tpu_reset()` | `reset()` |
-| 中断处理 | `platform_tdma_irq()` | `irq_handle()` / `clear_interrupt()` |
-| 挂起 | `cvi_tpu_suspend()` → `platform_tpu_suspend()` | `suspend()` |
-| 恢复 | `cvi_tpu_resume()` → `platform_tpu_resume()` | `resume()` |
-| 模块移除 | `cvi_tpu_remove()` | (由调用者管理资源释放) |
+| 维度 | Linux 驱动实现 | Rust 库实现 | StarryOS 适配层 |
+|---|---|---|---|
+| 设备生命周期 | `cvi_tpu_probe/open/remove` + `platform_tpu_*` | `TpuDevice::new/open/platform_init/platform_deinit` | 在 `/dev/cvi-tpu0` 设备对象中持有 `TpuDevice` |
+| 提交入口 | `CVITPU_SUBMIT_DMABUF` -> `cvi_tpu_submit()` -> worker -> `platform_run_dmabuf()` | 直接 `run_dmabuf()` | `ioctl(CVITPU_SUBMIT_DMABUF)` 同步调用 `run_dmabuf()` |
+| 等待入口 | `CVITPU_WAIT_DMABUF` -> `wait_event_interruptible(done_list)` | 库不管理 OS 等待队列 | `wait_dmabuf` 在适配层按 `seq_no` 查询 done_list |
+| 缓存同步 | `CVITPU_DMABUF_FLUSH/INVLD(_FD)` | 由 `KernelFns::dma_sync_for_*` 抽象 | StarryOS 用 fence/ion 信息做同步 |
+| 描述符解析 | 内核直接按 C 结构体解析 `dma_hdr_t + cvi_cpu_sync_desc_t[]` | `parse_dmabuf_view()` 统一解析与边界检查 | 适配层调用 `parse_dmabuf_view()`，不再手写解析 |
+| TDMA 完成等待 | 中断完成 + completion 等待 | `wait_tdma_done()` 紧凑轮询 + 超时 | 由库内部处理，适配层仅接收结果 |
+| 超时恢复 | `platform_tpu_reset()` | `reset()` | `run_dmabuf` 超时后可由上层执行 reset |
+| 挂起恢复 | `platform_tpu_suspend/resume` | `suspend()/resume()` | 可由系统电源管理路径调用 |
 
-### RustOS 集成调用流程
+常用 ioctl 对照（用户态视角）：
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     RustOS TPU 驱动初始化                     │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  1. 系统启动 / 设备树解析                                      │
-│     ├── 获取 TDMA 寄存器基地址 (如 0x0C00_0000)               │
-│     ├── 获取 TIU 寄存器基地址 (如 0x0C01_0000)                │
-│     └── 获取中断号                                           │
-│                                                             │
-│  2. 创建设备实例 (对应 probe)                                 │
-│     └── TpuDevice::new(tdma_base, tiu_base, config, kfns)   │
-│     └── tpu.probe_setting()                                 │
-│                                                             │
-│  3. 注册中断处理函数                                          │
-│     └── 在中断上下文调用 tpu.irq_handle()                     │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────┐
-│                     应用程序打开设备                           │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  4. 打开设备 (首次使用)                                       │
-│     └── tpu.open()                                          │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────┐
-│                       执行推理任务                            │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  5. 推理前初始化                                              │
-│     └── tpu.platform_init()                                 │
-│         ├── enable_clocks()  // KernelFns                   │
-│         └── reset()                                         │
-│                                                             │
-│  6. 执行推理 (二选一)                                         │
-│     ├── DMA 描述符模式:                                      │
-│     │   └── tpu.run_dmabuf(paddr, &header, &descs)          │
-│     │       ├── set_array_base()                            │
-│     │       ├── resync_cmd_id()                             │
-│     │       ├── program_tiu_descriptor()                    │
-│     │       ├── program_tdma_descriptor()                   │
-│     │       ├── wait_tdma_done()                            │
-│     │       └── poll_cmdbuf_done()                          │
-│     │                                                       │
-│     └── PIO 直接传输模式:                                    │
-│         └── tpu.run_pio(&pio_info)                          │
-│             ├── resync_cmd_id()                             │
-│             ├── set_tdma_pio()                              │
-│             └── wait_tdma_done()                            │
-│                                                             │
-│  7. 推理后清理                                               │
-│     ├── 成功: tpu.platform_deinit()                         │
-│     └── 超时: tpu.reset()                                   │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────┐
-│                       电源管理 (可选)                         │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  8. 系统挂起                                                 │
-│     └── tpu.suspend()                                       │
-│         ├── 备份寄存器状态                                   │
-│         └── disable_clocks()                                │
-│                                                             │
-│  9. 系统恢复                                                 │
-│     └── tpu.resume()                                        │
-│         ├── enable_clocks()                                 │
-│         └── 恢复寄存器状态                                   │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
+| ioctl | Linux 语义 | StarryOS 当前语义 |
+|---|---|---|
+| `CVITPU_SUBMIT_DMABUF` (`_IOC(_IOC_WRITE, 0x70, 0x1, 0x8)`) | 提交任务入队 | 同步执行一次 `run_dmabuf` 并记录 `seq_no` 结果 |
+| `CVITPU_WAIT_DMABUF` (`_IOC(_IOC_READ|_IOC_WRITE, 0x70, 0x6, 0x8)`) | 按 `seq_no` 阻塞等待完成 | 按 `seq_no` 轮询 done_list 直到完成或超时 |
+| `CVITPU_DMABUF_FLUSH` (`nr=0x4`) | CPU -> Device cache sync | 调用 `dma_sync_for_device` |
+| `CVITPU_DMABUF_INVLD` (`nr=0x5`) | Device -> CPU cache sync | 调用 `dma_sync_for_cpu` |
 
-### 完整示例代码
+### 在Rust OS中的调用序列
+
+基于 [YOLOv8 on StarryOS](https://github.com/elliott10/StarryOS/tree/sg2002-dev/api/src/vfs/dev/cvi_tpu.rs) 实际运行于SG2002硬件平台的建议集成流程：
+
+1. 系统初始化阶段
+    - 创建 `TpuDevice::new(...)`
+    - 调用 `probe_setting()`
+    - 在设备初始化阶段调用一次 `platform_init()`
+
+2. 用户态准备阶段（`/dev/ion` + `/dev/cvi-tpu0`）
+    - `ION_IOC_ALLOC` 分配 dmabuf
+    - `mmap` 映射 ion buffer 到用户态
+    - `CVITPU_DMABUF_INVLD` / `CVITPU_DMABUF_FLUSH` 做缓存同步
+
+3. 提交执行阶段（核心热路径）
+    - `CVITPU_SUBMIT_DMABUF`
+    - 驱动侧通过 `parse_dmabuf_view()` 解析 header/descs
+    - 调用 `run_dmabuf(paddr, header, descs)`
+
+4. 等待完成阶段
+    - `CVITPU_WAIT_DMABUF`
+    - 使用与 submit 一致的 `seq_no` 获取结果
+
+5. 可选收尾
+    - 继续下一帧提交（推荐）
+    - 设备长时间空闲时再 `platform_deinit()`
+
+### 适配的示例代码
 
 ```rust
-use core::ptr::NonNull;
-use tpu_sg2002::{
-    KernelFns, LogLevel, PhysAddr, TimeStamp,
-    TpuConfig, TpuDevice, TpuError,
-    DmaHeader, CpuSyncDesc, TpuTdmaPioInfo,
-};
 
 // 1. 实现 KernelFns trait
 struct MyKernelFns {
@@ -202,37 +148,27 @@ fn tpu_irq_handler(tpu: &mut TpuDevice<MyKernelFns>) {
     // 根据 status 处理中断
 }
 
-// 4. 执行推理任务
-fn run_inference(
+// 4. 执行一次 dmabuf 提交（StarryOS 驱动热路径）
+fn submit_one_dmabuf(
     tpu: &mut TpuDevice<MyKernelFns>,
+    dmabuf_vaddr: *const u8,
+    dmabuf_len: usize,
     dmabuf_paddr: PhysAddr,
-    header: &DmaHeader,
-    descs: &[CpuSyncDesc],
 ) -> Result<(), TpuError> {
-    // 初始化
-    tpu.platform_init()?;
-    
-    // 执行
-    let result = tpu.run_dmabuf(dmabuf_paddr, header, descs);
-    
-    // 清理
-    match result {
-        Ok(()) => {
-            tpu.platform_deinit();
-            Ok(())
-        }
-        Err(TpuError::Timeout) => {
-            tpu.reset()?;
-            Err(TpuError::Timeout)
-        }
-        Err(e) => {
-            tpu.platform_deinit();
-            Err(e)
-        }
+    // dmabuf 结构解析已下沉到 tpu_sg2002
+    let parsed = unsafe { parse_dmabuf_view(dmabuf_vaddr, dmabuf_len) }?;
+
+    // 直接执行，header/descs 为零拷贝借用
+    let result = tpu.run_dmabuf(dmabuf_paddr, parsed.header, parsed.descs);
+
+    if let Err(TpuError::Timeout) = result {
+        tpu.reset()?;
     }
+
+    result
 }
 
-// 5. 电源管理
+// 5. 电源管理（可选）
 fn tpu_suspend(tpu: &mut TpuDevice<MyKernelFns>) -> Result<(), TpuError> {
     tpu.suspend()
 }
@@ -240,16 +176,34 @@ fn tpu_suspend(tpu: &mut TpuDevice<MyKernelFns>) -> Result<(), TpuError> {
 fn tpu_resume(tpu: &mut TpuDevice<MyKernelFns>) -> Result<(), TpuError> {
     tpu.resume()
 }
+
+// 6. 用户态 ioctl 的典型顺序（伪代码）
+fn user_ioctl_sequence_example() {
+    // open("/dev/cvi-tpu0")
+    // open("/dev/ion")
+    // ION_IOC_ALLOC + mmap
+    // ioctl(CVITPU_DMABUF_INVLD)
+    // fill command buffer
+    // ioctl(CVITPU_DMABUF_FLUSH)
+    // ioctl(CVITPU_SUBMIT_DMABUF)
+    // ioctl(CVITPU_WAIT_DMABUF)
+}
 ```
 
 ## KernelFns Trait
 
 实现此 trait 以适配不同运行环境：
 
+精简评估结论：
+- `now_us` 是硬性必需（超时与轮询逻辑核心依赖）。
+- `enable_clocks/disable_clocks/reset` 保留为可选钩子，符合不同 SoC 的电源域差异。
+- `dma_sync_for_device/dma_sync_for_cpu` 保留为可选钩子，用于兼容有 cache 维护要求的平台。
+- `sleep_ms` 在当前 SG2002 快路径不是必需；已调整为默认空实现，用于降低接入方实现负担。
+
 ```rust
 pub trait KernelFns {
     /// 毫秒级睡眠
-    fn sleep_ms(&self, ms: u32);
+    fn sleep_ms(&self, _ms: u32) {}
     
     /// 获取微秒级单调时间戳
     fn now_us(&self) -> TimeStamp;
