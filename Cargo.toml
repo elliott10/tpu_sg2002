@@ -1,10 +1,10 @@
 [package]
 name = "tpu-sg2002"
-authors = ["Luoyuan Xiao <xiaoluoyuan@163.com>", "Claude Opus 4.5 (Anthropic)"]
+authors = ["Luoyuan Xiao <xiaoluoyuan@163.com>", "Zechen Peng <927068267@qq.com>", "Claude Opus 4.5 (Anthropic)"]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0"
-repository = "https://github.com/elliott10/tpu-sg2002"
+repository = "https://github.com/elliott10/tpu_sg2002.git"
 description = "TPU driver in Rust for SG2002 SoC."
 keywords = ["tpu", "sg2002", "riscv", "bare-metal"]
 categories = ["embedded", "hardware-support", "no-std"]
