@@ -1,7 +1,7 @@
 //! TPU device implementation for SG2002.
 
 use core::{hint::spin_loop, ptr::NonNull};
-use log::debug;
+use log::{debug, error, info};
 
 use crate::{
     CpuSyncDesc, DmaHeader, KernelFns, PhysAddr, TpuConfig, TpuError,
@@ -55,7 +55,7 @@ impl<K: KernelFns> TpuDevice<K> {
     }
 
     pub fn initialize(&mut self) -> Result<(), TpuError> {
-        debug!("TPU device initializing");
+        info!("TPU device initializing");
         Ok(())
     }
 
@@ -72,7 +72,7 @@ impl<K: KernelFns> TpuDevice<K> {
         let int_status = (reg_value >> 16) & !registers::TDMA_MASK_INIT;
         self.write32(self.tdma_base, registers::TDMA_INT_MASK, 0xFFFF_0000);
         self.sync_backup = true;
-        debug!("clear_interrupt: status=0x{:x}", int_status);
+        info!("clear_interrupt: int_mask=0x{:x}, sync_status=0x{:x}, int_status=0x{:x}", reg_value, self.last_tdma_sync_status, int_status);
         int_status
     }
 
@@ -173,13 +173,13 @@ impl<K: KernelFns> TpuDevice<K> {
         }
 
         self.kfns.disable_clocks();
-        debug!("TPU suspended");
+        info!("TPU suspended");
         Ok(())
     }
 
     /// Resume TPU.
     pub fn resume(&mut self) -> Result<(), TpuError> {
-        debug!("TPU resuming");
+        info!("TPU resuming");
         self.kfns.enable_clocks();
         self.suspend_handle_int = false;
 
@@ -200,32 +200,33 @@ impl<K: KernelFns> TpuDevice<K> {
         self.write32(self.tdma_base, registers::TDMA_DES_BASE, self.reg_backup.tdma_des_base);
         self.write32(self.tdma_base, registers::TDMA_DEBUG_MODE, self.reg_backup.tdma_dbg_mode);
         self.write32(self.tdma_base, registers::TDMA_DCM_DISABLE, self.reg_backup.tdma_dcm_disable);
-        debug!("TPU resumed");
+        info!("TPU resumed");
         Ok(())
     }
 
     pub fn open(&mut self) -> Result<(), TpuError> { Ok(()) }
 
     pub fn reset(&mut self) -> Result<(), TpuError> {
-        debug!("TPU reset");
+        info!("TPU reset");
         self.kfns.reset();
         Ok(())
     }
 
     pub fn platform_init(&mut self) -> Result<(), TpuError> {
-        debug!("TPU platform_init");
+        info!("TPU platform_init");
         self.kfns.enable_clocks();
         self.reset()
     }
 
     pub fn platform_deinit(&mut self) {
-        debug!("TPU platform_deinit");
+        info!("TPU platform_deinit");
         self.kfns.disable_clocks();
     }
 
     pub fn pmu_enable(&mut self, enable: bool, event: TpuPmuEvent) -> Result<(), TpuError> {
-        debug!("pmu_enable: enable={}, event={:?}", enable, event);
+        info!("pmu_enable: enable={}, event={:?}", enable, event);
         if enable && (self.config.pmu_buf_size == 0 || self.config.pmu_buf_paddr == 0) {
+            error!("pmu_enable: PMU buffer not configured");
             return Err(TpuError::InvalidParameter);
         }
         TpuPmu::enable(self.tdma_base, enable, event, self.config.pmu_buf_paddr, self.config.pmu_buf_size);
@@ -234,16 +235,18 @@ impl<K: KernelFns> TpuDevice<K> {
 
     /// Run a DMA buffer.
     pub fn run_dmabuf(&mut self, dmabuf_paddr: PhysAddr, header: &DmaHeader, descs: &[CpuSyncDesc]) -> Result<(), TpuError> {
-        debug!("run_dmabuf: paddr=0x{:x}, desc_count={}", dmabuf_paddr, header.cpu_desc_count);
-        
+        info!("++ run_dmabuf: paddr=0x{:x}, desc_count={}", dmabuf_paddr, header.cpu_desc_count);
+
         if !header.is_valid() {
-            debug!("run_dmabuf: invalid header");
+            error!("run_dmabuf: invalid header");
             return Err(TpuError::InvalidParameter);
         }
         if descs.len() < header.cpu_desc_count as usize {
-            debug!("run_dmabuf: desc count mismatch");
+            error!("run_dmabuf: desc count mismatch");
             return Err(TpuError::InvalidParameter);
         }
+
+        crate::cache::dcache_clean_invalidate_all();
 
         self.sync_backup = false;
         self.suspend_handle_int = false;
@@ -258,7 +261,7 @@ impl<K: KernelFns> TpuDevice<K> {
         for (i, desc) in descs.iter().take(header.cpu_desc_count as usize).enumerate() {
             let bd_num = desc.bd_count();
             let tdma_num = desc.tdma_count();
-            debug!("run_dmabuf: desc[{}] bd={}, tdma={}", i, bd_num, tdma_num);
+            info!("run_dmabuf: desc[{}] bd={}, tdma={}", i, bd_num, tdma_num);
 
             self.resync_cmd_id();
 
@@ -268,7 +271,14 @@ impl<K: KernelFns> TpuDevice<K> {
 
             if tdma_num > 0 {
                 self.program_tdma_descriptor(desc.offset_gdma, tdma_num);
+                info!("run_dmabuf: desc[{}] after program_tdma, TDMA_CTRL=0x{:x}, TDMA_INT_MASK=0x{:x}, TDMA_SYNC_STATUS=0x{:x}",
+                    i,
+                    self.read32(self.tdma_base, registers::TDMA_CTRL),
+                    self.read32(self.tdma_base, registers::TDMA_INT_MASK),
+                    self.read32(self.tdma_base, registers::TDMA_SYNC_STATUS));
+                
                 self.wait_tdma_done()?;
+                info!("run_dmabuf: desc[{}] after wait_tdma_done, TDMA_SYNC_STATUS=0x{:x}", i, self.last_tdma_sync_status);
             }
 
             if !self.suspend_handle_int {
@@ -283,7 +293,7 @@ impl<K: KernelFns> TpuDevice<K> {
             }
         }
 
-        debug!("run_dmabuf: completed");
+        info!("run_dmabuf: completed");
         Ok(())
     }
 
@@ -343,7 +353,7 @@ impl<K: KernelFns> TpuDevice<K> {
         let start = self.kfns.now_us();
         while !self.is_idle() {
             if self.kfns.now_us().saturating_sub(start) > TIMEOUT_US {
-                debug!("wait_idle: timeout");
+                error!("wait_idle: timeout");
                 return Err(TpuError::Timeout);
             }
             spin_loop();
@@ -352,7 +362,7 @@ impl<K: KernelFns> TpuDevice<K> {
     }
 
     pub fn emergency_stop(&mut self) {
-        debug!("emergency_stop");
+        info!("emergency_stop");
         self.write32(self.tdma_base, registers::TDMA_CTRL, 0);
         let reg_val = self.read32(self.tiu_base, registers::BD_CTRL_BASE_ADDR);
         self.write32(self.tiu_base, registers::BD_CTRL_BASE_ADDR,
@@ -378,14 +388,27 @@ impl<K: KernelFns> TpuDevice<K> {
 
     fn wait_tdma_done(&mut self) -> Result<(), TpuError> {
         let start = self.kfns.now_us();
+        let mut last_sync: u32 = 0;
         loop {
-            let int_status = (self.read32(self.tdma_base, registers::TDMA_INT_MASK) >> 16) & !registers::TDMA_MASK_INIT;
+            let int_mask = self.read32(self.tdma_base, registers::TDMA_INT_MASK);
+            let sync_status = self.read32(self.tdma_base, registers::TDMA_SYNC_STATUS);
+            let int_status = (int_mask >> 16) & !registers::TDMA_MASK_INIT;
+
+            let tdma_done = (sync_status >> 16) & 0xFFFF;
+            if tdma_done != last_sync {
+                last_sync = tdma_done;
+                if tdma_done % 100 == 0 {
+                    info!("++ wait_tdma_done: progress tdma_done={}/tdma_num int_status=0x{:x}", tdma_done, int_status);
+                }
+            }
+
             if int_status != 0 {
+                info!("Int triggered in wait_tdma_done, int_status=0x{:x}, sync_status=0x{:x}, tdma_done={}", int_status, sync_status, tdma_done);
                 self.clear_interrupt();
                 return Ok(());
             }
             if self.kfns.now_us().saturating_sub(start) > TIMEOUT_US {
-                debug!("wait_tdma_done: timeout");
+                error!("wait_tdma_done: timeout, sync_status=0x{:x}, tdma_done={}", sync_status, tdma_done);
                 return Err(TpuError::Timeout);
             }
             spin_loop();
@@ -394,7 +417,7 @@ impl<K: KernelFns> TpuDevice<K> {
 
     fn poll_cmdbuf_done(&mut self, bd_cmd_id: u32, tdma_cmd_id: u32) -> Result<(), TpuError> {
         if tdma_cmd_id > 0 && (self.last_tdma_sync_status >> 16) < tdma_cmd_id {
-            debug!("poll_cmdbuf_done: tdma sync id mismatch");
+            error!("TPU poll_cmdbuf_done: tdma sync id mismatch, sync_status=0x{:x}, tdma_cmd_id={}", self.last_tdma_sync_status, tdma_cmd_id);
             return Err(TpuError::DeviceError);
         }
 
@@ -409,7 +432,7 @@ impl<K: KernelFns> TpuDevice<K> {
                     break;
                 }
                 if self.kfns.now_us().saturating_sub(start) > TIMEOUT_US {
-                    debug!("poll_cmdbuf_done: tiu timeout");
+                    error!("poll_cmdbuf_done: tiu timeout");
                     return Err(TpuError::Timeout);
                 }
                 spin_loop();

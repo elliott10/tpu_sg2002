@@ -228,12 +228,45 @@ pub trait KernelFns {
 }
 ```
 
-
 ## 编译
 
 ```bash
 cargo build --target=riscv64gc-unknown-none-elf
 ```
+
+## Cache 指令的说明
+
+SG2002 硬件板使用了 XuanTie C906/C910 CPU, 并支持一套丰富的 cache 维护指令。正确使用这些指令对于 DMA 数据一致性和性能至关重要。
+
+### 常见术语
+
+- Clean / Writeback：把脏 cache line 回写到下一级存储，不一定无效该行
+- Invalidate：无效 cache line，不回写脏数据
+- Clean + Invalidate：先回写再无效
+- 全量操作：对整级 cache 生效（例如 dcache.call/dcache.ciall/dcache.iall）
+- 范围操作：对某段地址按 cache line 执行（例如 dcache.cpa/cipa/ipa）
+
+### 推荐的Cache维护策略
+
+| 场景 | 推荐操作 | 指令语义 | 本库 API |
+|---|---|---|---|
+| CPU 写完 DMA 缓冲，设备马上读（DMA_TO_DEVICE） | 按物理地址 clean | dcache.cpa | `cache::dcache_clean_range_by_pa(paddr, size)` |
+| 设备写完 DMA 缓冲，CPU 马上读（DMA_FROM_DEVICE） | 按物理地址 invalidate（或保守用 clean+invalidate） | dcache.ipa / dcache.cipa | `cache::dcache_invalidate_range_by_pa(paddr, size)` 或 `cache::dcache_clean_invalidate_range_by_pa(paddr, size)` |
+| 双向 DMA 或方向不确定 | 按物理地址 clean+invalidate | dcache.cipa | `cache::dcache_clean_invalidate_range_by_pa(paddr, size)` |
+| 用户态 VA 与内核 VA 映射同一 PA（VA alias） | 避免只做 VA 操作，优先 PA 或全量 | dcache.cpa/cipa 或 dcache.call/ciall | `cache::dcache_clean_range_by_pa`/`cache::dcache_clean_invalidate_range_by_pa` 或 `cache::dcache_clean_all`/`cache::dcache_clean_invalidate_all` |
+| 调试或异常恢复，需强制一次全局整理 | 全量 clean / clean+inv / inv | dcache.call / dcache.ciall / dcache.iall | `cache::dcache_clean_all` / `cache::dcache_clean_invalidate_all` / `cache::dcache_invalidate_all` |
+
+### fence / sync 指令简述
+
+- `fence`：内存访问顺序屏障。它保证前后的读写顺序，不负责回写或无效 cache line。
+- `fence iorw, iorw`：更强顺序约束，常用于设备寄存器访问与 DMA 同步边界。
+- `fence.i`：指令流同步，保证后续取指看到新写入的代码；它不等价于 dcache clean/invalidate。
+- `sync.is`（Xuantie C910/C906 扩展）：用于 cache 维护后的同步收敛，常与 `dcache.cpa/cipa/ipa` 配合使用。
+- `sfence.vma`：TLB 刷新相关，不是 cache 维护指令；通常在页表修改后使用。
+
+实践建议：
+- 先做 cache 维护（`cpa/cipa/ipa` 或全量 `call/ciall/iall`），再做 `sync.is` / `fence`。
+- 不要把 `fence` 当作 cache flush 的替代；`fence` 只管顺序，不管脏行回写。
 
 ## 参考
 

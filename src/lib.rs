@@ -22,7 +22,14 @@
 //! ```
 
 #![no_std]
+#![allow(unused)]
 
+#[cfg(target_arch = "riscv64")]
+#[path = "cache_c910.rs"]
+pub mod cache;
+#[cfg(not(target_arch = "riscv64"))]
+#[path = "cache_stub.rs"]
+pub mod cache;
 mod device;
 mod kernel_fns;
 mod types;
